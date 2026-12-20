@@ -202,8 +202,8 @@ class AllamoConfiguration:
         parser.add_argument('--dataset_validation_file_prefix', type=str, help='Prefix for validation dataset files')
 
         parser.add_argument('--eval_only', action='store_true', default=None, help='Run evaluation without training')
-        parser.add_argument('--eval_interval', type=int, help='Number of iterations between evaluations')
-        parser.add_argument('--eval_iters', type=int, help='Number of iterations to run for each evaluation (disabled if <= 0)')
+        parser.add_argument('--eval_interval', type=int, help='Training iterations between evaluations (<= 0 disables periodic evaluation)')
+        parser.add_argument('--eval_iters', type=int, help='Batches per evaluation, continuing from the previous call. Values <= 0 evaluate the full split from the start (default: -1).')
 
         parser.add_argument('--model_type', type=str, help='Model type to use')
         parser.add_argument('--block_size', type=int, help='The maximum sequence length that this model might ever be used with')

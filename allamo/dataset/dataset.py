@@ -30,6 +30,8 @@ class AllamoDataset:
             self.dataset_files_lst = config.dataset_validation_files
             self.dataset_file_prefix = config.dataset_validation_file_prefix
 
+        self.full_validation = not train_split and config.eval_iters <= 0
+        self.num_samples = 0  # Global sample count before sharding for full validation
         self.data = None
         self.data_in_alm_format = False
         self.dataset_files = self.get_dataset_files()
@@ -65,8 +67,18 @@ class AllamoDataset:
         new_data = None
         if load_dataset_file.endswith('.bin'):
             assert self.training_type == 'pre', 'NumPy format is supported only for pre-training'
-            step_size = self.world_size * self.sample_size
             new_data = torch.from_numpy(np.fromfile(load_dataset_file, dtype=np.uint16).astype(np.int16))
+        elif load_dataset_file.endswith('.pt'):
+            assert self.training_type != 'dpo', 'DPO training only supports the ALM format'
+            new_data = torch.load(load_dataset_file, map_location='cpu', weights_only=True)
+        elif load_dataset_file.endswith('.alm'):
+            new_data = joblib.load(load_dataset_file)
+
+        continuous = isinstance(new_data, torch.Tensor)
+        if self.full_validation:
+            new_data = self.validation_shard(new_data)
+        elif continuous:
+            step_size = self.world_size * self.sample_size
             if step_size > len(new_data):
                 logger.warning(
                     f"Dataset file {load_dataset_file} does not have enough data and will be ignored. "
@@ -75,27 +87,12 @@ class AllamoDataset:
                 return False
             new_data = self.align_and_transform_continuous_data_to_samples(new_data, step_size)
             new_data = self.limit_samples_to_rank(new_data)
-        elif load_dataset_file.endswith('.pt'):
-            assert self.training_type != 'dpo', 'DPO training only supports the ALM format'
-            new_data = torch.load(load_dataset_file, map_location='cpu', weights_only=True)
-            if isinstance(new_data, torch.Tensor):
-                step_size = self.world_size * self.sample_size
-                if step_size > len(new_data):
-                    logger.warning(
-                        f"Dataset file {load_dataset_file} does not have enough data and will be ignored. "
-                        f"Expected at least {step_size} tokens but found only {len(new_data)}"
-                    )
-                    return False
-                new_data = self.align_and_transform_continuous_data_to_samples(new_data, step_size)
-                new_data = self.limit_samples_to_rank(new_data)
-            else:
-                new_data = self.align_and_limit_to_rank(new_data, load_dataset_file)
-                if new_data:
-                    self.pad_or_truncate_to_block_size(new_data)
-        elif load_dataset_file.endswith('.alm'):
-            new_data = joblib.load(load_dataset_file)
+        else:
             new_data = self.align_and_limit_to_rank(new_data, load_dataset_file)
-        
+
+        if new_data and not continuous and load_dataset_file.endswith('.pt'):
+            self.pad_or_truncate_to_block_size(new_data)
+
         if new_data:
             self.data = new_data
             self.data_in_alm_format = load_dataset_file.endswith('.alm')
@@ -105,6 +102,25 @@ class AllamoDataset:
         else:
             return False
         
+    def validation_shard(self, data):
+        """Keep real samples only, including files smaller than the DP group."""
+        if isinstance(data, torch.Tensor):
+            if len(data) < 2:
+                return None
+            self.num_samples = (len(data) + self.sample_size - 1) // self.sample_size
+            rank = self.rank if self.rank < self.num_samples else 0
+            samples = [data[i:i + self.sample_size]
+                       for i in range(rank * self.sample_size, len(data), self.world_size * self.sample_size)]
+            # A lone final token needs the preceding token as input.
+            if len(samples[-1]) == 1:
+                samples[-1] = data[-2:]
+            return samples
+        if not isinstance(data, list) or not data:
+            return None
+        self.num_samples = len(data)
+        # Even an empty rank needs a forward pass for distributed collectives.
+        return self.limit_samples_to_rank(data) or data[:1]
+
     def align_and_limit_to_rank(self, new_data, load_dataset_file):
         if isinstance(new_data, list):
             if self.world_size > len(new_data):

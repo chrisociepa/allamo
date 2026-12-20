@@ -57,7 +57,12 @@ There are other options and formats for handling datasets:
 
 ## Training
 
-Use the script `train.py` to start your training. It reads a `train.bin` and `val.bin` files from the dataset directory. 
+Use `train.py` to start training. Specify training data with `--dataset_train_files` or `--dataset_train_dir`.
+
+To enable validation, set `--dataset_validation_files` (comma-separated paths) or `--dataset_validation_dir`. Use `--eval_interval` to set the number of training iterations between evaluations (default 1000). A non-positive interval disables periodic validation.
+
+- With `eval_iters <= 0` (default `-1`), each evaluation starts at the first file and covers the entire validation split in sorted file order, including partial batches.
+- With `eval_iters > 0`, each evaluation processes that many batches per data-parallel rank and continues where the previous evaluation stopped.
 
 The training script can be run on both a single node with one or more GPUs, as well as on multiple nodes with Distributed Data Parallel (DDP).
 

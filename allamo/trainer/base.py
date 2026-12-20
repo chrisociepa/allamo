@@ -47,6 +47,7 @@ class ModelOutput:
     # local (this micro-batch, this rank) normalizer of the main loss, e.g. number of
     # unmasked target tokens; used to compute a token-weighted validation loss
     loss_denominator: torch.Tensor = None
+    accuracy_denominator: int = None
 
 class BaseTrainer:
     
@@ -86,14 +87,15 @@ class BaseTrainer:
         init_torch(self.train_ctx, self.config, distributed=self.distributed())
     
     def init_dataloaders(self):
-        self.train_dataloader = AllamoDataLoader(
+        self.train_dataloader = None if self.config.eval_only else AllamoDataLoader(
             config=self.config,
             rank=self.dp_rank,
             world_size=self.dp_world_size,
             train_split=True
         )
 
-        if self.config.eval_iters > 0 and self.config.eval_interval > 0:
+        has_validation_data = self.config.dataset_validation_files or self.config.dataset_validation_dir
+        if self.config.eval_only or (self.config.eval_interval > 0 and (has_validation_data or self.config.eval_iters > 0)):
             self.val_dataloader = AllamoDataLoader(
                 config=self.config,
                 rank=self.dp_rank,
@@ -108,9 +110,8 @@ class BaseTrainer:
         self.model_spec = get_model_spec(self.config.model_type)
         self.checkpoint_manager = CheckpointManager(self.config, self.train_ctx, self.train_dataloader, self.model_spec)
         self.checkpoint_manager.init_checkpoint()
-        self.train_dataloader.load_datasets()
-        if self.val_dataloader:
-            self.val_dataloader.load_datasets()
+        if self.train_dataloader:
+            self.train_dataloader.load_datasets()
         self.model_config = create_model_config(self.config, self.model_spec)
         self.model_ctx = nullcontext()
         self.log_init_learning_rate()
@@ -146,7 +147,7 @@ class BaseTrainer:
         torch.cuda.empty_cache()
     
     def should_evaluate(self):
-        return self.config.eval_iters > 0 and self.config.eval_interval > 0 and self.train_ctx.iter_num % self.config.eval_interval == 0
+        return self.val_dataloader is not None and self.config.eval_interval > 0 and self.train_ctx.iter_num % self.config.eval_interval == 0
 
     def should_save_last_checkpoint(self):
         return self.config.checkpoint_interval > 0 and self.train_ctx.iter_num > self.start_iter and self.train_ctx.iter_num % self.config.checkpoint_interval == 0
@@ -265,30 +266,33 @@ class BaseTrainer:
     
     @torch.no_grad()
     def evaluate_val_loss(self):
-        self.val_dataloader.reset_offset()
         self.model.eval()
-        validation_metrics = torch.zeros(5, dtype=torch.float64).to(self.config.device)
-        for _ in range(self.config.eval_iters):
-            batch = self.val_dataloader.get_batch()
-            model_output = self.forward_step(batch, 1, False)
-            # weight each batch's (locally normalized) loss by its normalizer, so the final
-            # value is sum(per_token_loss) / sum(tokens), not a mean of per-batch means
-            if model_output.loss_denominator is not None:
-                loss_weight = model_output.loss_denominator.item()
-            else:
-                loss_weight = 1.0 # e.g. DPO, where the loss is already a per-sample mean
-            validation_metrics[0] += model_output.loss.item() * loss_weight
-            validation_metrics[1] += model_output.unmasked_labels
-            validation_metrics[2] += model_output.accuracy
-            validation_metrics[3] += 1
-            validation_metrics[4] += loss_weight
-        validation_metrics = self.dist_all_reduce(validation_metrics, op=dist.ReduceOp.SUM)
-        assert int(validation_metrics[3].item()) == self.config.eval_iters * self.dp_world_size
-        val_loss = (validation_metrics[0] / validation_metrics[4].clamp(min=1e-12)).float()
-        val_acc = validation_metrics[2] / validation_metrics[3]
-        self.model.train()
-        return val_loss, validation_metrics[1], val_acc
-    
+        validation_metrics = torch.zeros(5, dtype=torch.float64, device=self.config.device)
+        try:
+            for batch, sample_count in self.val_dataloader.iter_validation_batches():
+                model_output = self.forward_step(batch, 1, False)
+                if not sample_count:
+                    continue
+
+                # Supervised loss is a token mean, DPO loss is a mean over pairs.
+                loss_weight = sample_count if model_output.loss_denominator is None else model_output.loss_denominator.item()
+                accuracy_weight = model_output.accuracy_denominator
+                if accuracy_weight is None:
+                    accuracy_weight = model_output.unmasked_labels
+                validation_metrics[0] += model_output.loss.item() * loss_weight
+                validation_metrics[1] += model_output.unmasked_labels
+                validation_metrics[2] += model_output.accuracy * accuracy_weight
+                validation_metrics[3] += accuracy_weight
+                validation_metrics[4] += loss_weight
+            validation_metrics = self.dist_all_reduce(validation_metrics, op=dist.ReduceOp.SUM)
+            if validation_metrics[4].item() <= 0:
+                raise ValueError("Validation split contains no targets with positive weight")
+            val_loss = (validation_metrics[0] / validation_metrics[4]).float()
+            val_acc = validation_metrics[2] / validation_metrics[3].clamp(min=1)
+            return val_loss, validation_metrics[1], val_acc
+        finally:
+            self.model.train()
+
     def evaluate(self):
         eval_time = time.time()
         val_loss_t, unmasked_labels_t, val_acc_t = self.evaluate_val_loss()
@@ -296,7 +300,7 @@ class BaseTrainer:
 
         val_loss = val_loss_t.item()
 
-        if self.train_ctx.iter_num > self.start_iter and val_loss < self.train_ctx.best_val_loss:
+        if not self.config.eval_only and self.train_ctx.iter_num > self.start_iter and val_loss < self.train_ctx.best_val_loss:
             self.train_ctx.best_val_loss = val_loss
             if self.config.save_best_checkpoint:
                 self.save_checkpoint('ckpt')
@@ -674,6 +678,7 @@ class BaseTrainer:
         
         return ModelOutput(
             loss=dpo_loss,
+            accuracy_denominator=chosen_unmasked_labels,
             accuracy=accuracy,
             unmasked_labels=unmasked_labels
         )
