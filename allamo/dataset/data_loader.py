@@ -1,4 +1,3 @@
-import itertools
 import threading
 import time
 import torch
@@ -82,8 +81,15 @@ class AllamoDataLoader:
             input_pos = torch.stack([sample['input_pos'] for sample in samples]) if 'input_pos' in samples[0] else None
             seq_lens = [sample["seq_lens"] for sample in samples] if 'seq_lens' in samples[0] else None
         else:
+            # The last window of a continuous validation file can be short.
+            # Pad inputs with a valid token and exclude the padding from metrics.
+            missing = self.dataset.sample_size - len(samples[-1]) if self.dataset.full_validation else 0
+            if missing > 0:
+                samples[-1] = torch.nn.functional.pad(samples[-1], (0, missing), value=0)
             input_ids = torch.stack([sample[:-1] for sample in samples]).to(torch.int64)
             target_ids = torch.stack([sample[1:] for sample in samples]).to(torch.int64)
+            if missing > 0:
+                target_ids[-1, -missing:] = self.config.ignore_index
             target_weights = None
             attn_mask = None
             input_pos = None
@@ -125,7 +131,7 @@ class AllamoDataLoader:
     
     def reload_buffer(self, dataset):
         self.buffer = None
-        if self.dataset_offset + self.batch_size <= len(dataset):
+        if self.config.dataset_buffer and self.dataset_offset + self.batch_size <= len(dataset):
             self.buffer_thread = threading.Thread(target=self.update_buffer, args=(dataset,))
             self.buffer_thread.start()
         else:
@@ -177,6 +183,46 @@ class AllamoDataLoader:
         return len(self.dataset.processed_files)
     
     def reset_offset(self):
+        if self.buffer_thread is not None:
+            self.buffer_thread.join()
         self.dataset_offset = 0
         self.buffer = None
         self.buffer_thread = None
+
+    def iter_validation_batches(self):
+        """Yield (batch, real sample count). Only limited evaluations keep a cursor."""
+        # A runtime config override can switch between aligned and exact shards.
+        if self.dataset.full_validation != (self.config.eval_iters <= 0):
+            self.reset_offset()
+            self.init_datasets()
+
+        dataset = self.dataset
+        if not dataset.full_validation:
+            if not dataset.has_data():
+                self.load_datasets()
+                if not dataset.has_data():
+                    raise ValueError("No usable validation samples found")
+            for _ in range(self.config.eval_iters):
+                yield self.get_batch(), self.batch_size
+            return
+
+        # A single file can stay in memory between evaluations.
+        if len(dataset.dataset_files) == 1 and dataset.has_data():
+            yield from self._validation_file_batches()
+            return
+        dataset.processed_files.clear()
+        while dataset.load_next_dataset():
+            yield from self._validation_file_batches()
+            if len(dataset.processed_files) == len(dataset.dataset_files):
+                break
+
+    def _validation_file_batches(self):
+        dataset = self.dataset
+        for start in range(0, dataset.num_samples, self.batch_size * self.world_size):
+            if start + self.rank >= dataset.num_samples:
+                # Match the other ranks' forward count without counting a duplicate.
+                yield self.prepare_samples(dataset[:1]), 0
+            else:
+                offset = start // self.world_size
+                samples = dataset[offset:offset + self.batch_size]
+                yield self.prepare_samples(samples), len(samples)
