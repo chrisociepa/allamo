@@ -47,7 +47,14 @@ class OptimizerWrapper(Stateful):
         self.optim = optim
 
     def state_dict(self):
-        return get_optimizer_state_dict(self.model, self.optim)
+        state = get_optimizer_state_dict(self.model, self.optim)
+        # DCP requires every requested key to exist, including on older Muon runs.
+        # Variant-specific settings come from the current config on load.
+        for group in state["param_groups"]:
+            if group.get("use_muon"):
+                for key in ("muon_plus_normalization", "muon_plus_preserve_norm", "muon_lr_scaling"):
+                    group.pop(key, None)
+        return state
 
     def load_state_dict(self, state_dict: Dict[str, Any]):
         set_optimizer_state_dict(self.model, self.optim, optim_state_dict=state_dict)
@@ -126,13 +133,15 @@ class CheckpointManager:
 
     def should_load_optimizer_state(self):
         """
-        Optimizer state can be restored only for the same optimizer type.
-        When it changes (e.g. continuing an AdamW run with Muon), the model weights are loaded
+        Muon and Muon+ share the same momentum buffers and auxiliary AdamW state.
+        For incompatible types (e.g. continuing an AdamW run with Muon), the model weights are loaded
         and the optimizer starts from scratch.
         """
         if not self.is_checkpoint_available():
             return False
         if self.checkpoint_optimizer is None or self.checkpoint_optimizer == self.config.optimizer:
+            return True
+        if {self.checkpoint_optimizer, self.config.optimizer} == {"muon", "muon_plus"}:
             return True
         if self.train_ctx.master_process:
             logger.warning(

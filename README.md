@@ -118,6 +118,40 @@ torchrun --nnodes=2 --nproc-per-node=8 --rdzv-id=123 --rdzv-backend=c10d --rdzv-
 
 Note: in case your cluster does not have Infiniband interconnect prepend `NCCL_IB_DISABLE=1`.
 
+### Muon and Muon+
+
+Use `--optimizer muon` or `--optimizer muon_plus` with PyTorch 2.9+ for hidden
+linear weights. Other parameters still use AdamW. Both variants support single
+GPU, DDP and FSDP2 without CPU offload.
+
+[Muon+](https://arxiv.org/abs/2602.21545) normalizes the update after Newton-Schulz.
+To compare against an existing Muon run, change only `--optimizer` to
+`muon_plus`. Keep the same learning rate, momentum and LR adjustment.
+
+- `--muon_plus_normalization row_col` (default) normalizes rows first, then
+  columns. Other choices are `col_row`, `col` and `row`.
+- By default, Muon+ restores each matrix's pre-normalization Frobenius norm
+  up to bf16 rounding (Table 19). This preserves the magnitude of the Muon
+  step before weight decay for the same gradients, momentum and LR scaling.
+  Use `--no-muon_plus_preserve_norm` to skip this step.
+- Both optimizers default to Nesterov and `--muon_adjust_lr_fn match_rms_adamw`.
+  Both support `paper`, which scales LR by `sqrt(rows / columns)`.
+  This differs from PyTorch's `original` for wide matrices.
+- Resuming with either Muon variant restores momentum and auxiliary AdamW
+  state from either variant when the parameter group layout matches.
+  The current configuration controls Muon normalization, norm preservation,
+  LR scaling, momentum coefficient, Nesterov, Newton-Schulz steps and weight
+  decay. The trainer applies its LR schedule at each step.
+  Switching to or from standalone AdamW still resets optimizer state.
+
+For the momentum, normalization and scaling in Algorithm 1, use these flags
+and tune the Muon learning rate separately from AdamW:
+
+```bash
+--optimizer muon_plus --no-muon_nesterov --no-muon_plus_preserve_norm \
+  --muon_adjust_lr_fn paper --muon_plus_normalization row_col --muon_learning_rate 0.01
+```
+
 ### MFU and MTU
 
 During training, it is possible to calculate indicators such as Model Flops Utilization ([MFU](https://arxiv.org/abs/2204.02311)) and Model Time Utilization (MTU). To calculate MFU, you must specify the maximum declared number of FLOPs for the used GPU in the parameter `mfu_flops_peak`. For example, for the A100 40GB GPU with bfloat16/float16 precision, this value is `312e12`, or `165.2e12` for the RTX 4090. 
