@@ -8,6 +8,7 @@ MuonWithAuxAdamW presents Muon and AdamW as a single torch.optim.Optimizer. Grad
 learning rate updates and checkpointing (torch.save as well as DCP) therefore see one
 optimizer with one state_dict, laid out like any other PyTorch optimizer.
 """
+import math
 from collections.abc import Iterable
 from typing import Any
 
@@ -18,7 +19,16 @@ from torch.optim._muon import _adjust_lr, _zeropower_via_newtonschulz
 
 def _orthogonalize(update: torch.Tensor, group: dict) -> torch.Tensor:
     def newton_schulz(matrix):
-        return _zeropower_via_newtonschulz(matrix, group["ns_coefficients"], group["ns_steps"], group["eps"])
+        result = _zeropower_via_newtonschulz(matrix, group["ns_coefficients"], group["ns_steps"], group["eps"])
+        # Muon+ (arXiv:2602.21545, Algorithm 1). Normalize before re-sharding.
+        # Accumulate norms in FP32 without materializing a full FP32 matrix.
+        direction = group.get("muon_plus_normalization")
+        if direction:
+            for axis in direction.split("_"):
+                dim = {"col": 0, "row": 1}[axis]
+                norms = torch.linalg.vector_norm(result, dim=dim, keepdim=True, dtype=torch.float32)
+                result.mul_(norms.square_().add_(1e-8).rsqrt_())
+        return result
 
     if not isinstance(update, DTensor):
         return newton_schulz(update)
@@ -29,14 +39,14 @@ def _orthogonalize(update: torch.Tensor, group: dict) -> torch.Tensor:
 
 
 class Muon(torch.optim.Muon):
-    """torch.optim.Muon that also accepts DTensor parameters."""
+    """Extend torch.optim.Muon with DTensor support and optional Muon+ normalization."""
 
     def _has_dtensor_params(self) -> bool:
         return any(isinstance(p, DTensor) for group in self.param_groups for p in group["params"])
 
     @torch.no_grad()
     def step(self, closure=None):
-        if not self._has_dtensor_params():
+        if not self._has_dtensor_params() and not any(g.get("muon_plus_normalization") for g in self.param_groups):
             return super().step(closure)
 
         loss = None
@@ -62,7 +72,11 @@ class Muon(torch.optim.Muon):
                 buf.lerp_(grad, 1 - momentum)
                 update = grad.lerp(buf, momentum) if group["nesterov"] else buf
                 update = _orthogonalize(update, group)
-                adjusted_lr = _adjust_lr(lr, group["adjust_lr_fn"], param.shape)
+                if group.get("muon_plus_normalization"):
+                    # Unlike PyTorch's "original", the paper also scales down wide matrices.
+                    adjusted_lr = lr * math.sqrt(param.size(0) / param.size(1))
+                else:
+                    adjusted_lr = _adjust_lr(lr, group["adjust_lr_fn"], param.shape)
                 param.mul_(1 - lr * weight_decay)
                 param.add_(update, alpha=-adjusted_lr)
         return loss

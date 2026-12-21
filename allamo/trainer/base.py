@@ -141,7 +141,7 @@ class BaseTrainer:
             logger.info(f"Cosing decay learning rate enabled. Currect learning rate: {lr}")
         else:
             logger.info(f"Using constant learning rate: {self.config.learning_rate}")
-        if self.config.optimizer == 'muon':
+        if self.config.optimizer in ('muon', 'muon_plus'):
             logger.info(f"Muon learning rate: {get_muon_learning_rate(self.config.learning_rate, self.config)} (peak), scheduled like AdamW")
     
     def trigger_gc(self):
@@ -862,7 +862,7 @@ class BaseTrainer:
                 logger.info(
                     f"iter {self.train_ctx.iter_num:,}: loss {lossf:.4f}, ppl {ppl:.4f}, acc {accuracy:.4f}, "
                     f"iter time {iter_time_ms:.2f}ms, tokens {self.train_ctx.processed_tokens:,}, lr {lr:.8f}, "
-                    + (f"muon lr {muon_lr:.8f}, " if self.config.optimizer == 'muon' else "") +
+                    + (f"muon lr {muon_lr:.8f}, " if self.config.optimizer in ('muon', 'muon_plus') else "") +
                     f"mfu {mfu_str}, mtu {mtu*100:.2f}%, epoch {self.train_dataloader.epoch}, "
                     f"ETA: {self.calculate_eta()}"
                 )
@@ -900,7 +900,7 @@ class BaseTrainer:
                     }
                     if mfu > 0:
                         metrics['train/mfu'] = mfu
-                    if self.config.optimizer == 'muon':
+                    if self.config.optimizer in ('muon', 'muon_plus'):
                         metrics['train/muon_lr'] = muon_lr
                     if dflash_metrics:
                         metrics['train/draft_loss'] = draft_lossf

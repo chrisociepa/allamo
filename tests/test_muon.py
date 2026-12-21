@@ -124,8 +124,9 @@ def test_matches_separate_torch_optimizers():
         torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=name)
 
 
-def test_checkpoint_resume_matches_uninterrupted_training(tmp_path):
-    config = make_config()
+@pytest.mark.parametrize("kind", ["muon", "muon_plus"])
+def test_checkpoint_resume_matches_uninterrupted_training(tmp_path, kind):
+    config = make_config(optimizer=kind)
     model = TinyLM()
     optimizer = configure_optimizer(model, config, 'cpu')
     for step in range(2):
@@ -198,7 +199,7 @@ def _free_port():
         return s.getsockname()[1]
 
 
-def _fsdp2_worker(rank, world_size, port, out_dir):
+def _fsdp2_worker(rank, world_size, port, out_dir, kind):
     from torch.distributed.device_mesh import init_device_mesh
     from torch.distributed.fsdp import fully_shard
     from torch.distributed.tensor import DTensor
@@ -208,7 +209,7 @@ def _fsdp2_worker(rank, world_size, port, out_dir):
     dist.init_process_group('gloo', rank=rank, world_size=world_size)
     try:
         mesh = init_device_mesh('cpu', (world_size,))
-        config = make_config()
+        config = make_config(optimizer=kind)
 
         def build():
             torch.manual_seed(0)
@@ -250,14 +251,15 @@ class SimpleConfig:
     ignore_last_checkpoint_backup = True
 
 
-def test_fsdp2_matches_single_process_and_resumes_from_dcp(tmp_path):
-    mp.start_processes(_fsdp2_worker, args=(2, _free_port(), str(tmp_path)), nprocs=2,
+@pytest.mark.parametrize("kind", ["muon", "muon_plus"])
+def test_fsdp2_matches_single_process_and_resumes_from_dcp(tmp_path, kind):
+    mp.start_processes(_fsdp2_worker, args=(2, _free_port(), str(tmp_path), kind), nprocs=2,
                        join=True, start_method='spawn')
     results = [torch.load(tmp_path / f'result_{rank}.pt', weights_only=True) for rank in range(2)]
 
     torch.manual_seed(0)
     reference = TinyLM(hidden=6)
-    optimizer = configure_optimizer(reference, make_config(), 'cpu')
+    optimizer = configure_optimizer(reference, make_config(optimizer=kind), 'cpu')
     for step in range(4):
         tiny_loss(reference, step).backward()
         optimizer.step()
@@ -267,3 +269,42 @@ def test_fsdp2_matches_single_process_and_resumes_from_dcp(tmp_path):
         for expected, actual, actual_resumed in zip(reference.parameters(), sharded, resumed):
             torch.testing.assert_close(actual, expected.detach(), rtol=1e-5, atol=1e-6)
             torch.testing.assert_close(actual_resumed, actual, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("direction", ["col", "row", "col_row", "row_col"])
+def test_muon_plus_matches_algorithm_1(direction):
+    from torch.optim._muon import _zeropower_via_newtonschulz
+
+    torch.manual_seed(7)
+    model = TinyLM()
+    config = make_config(optimizer="muon_plus", muon_plus_normalization=direction, muon_nesterov=False)
+    optimizer = configure_optimizer(model, config, "cpu")
+    group = optimizer.param_groups[0]
+    expected = []
+    for weight in (model.up.weight, model.down.weight):
+        weight.grad = torch.randn_like(weight)
+        momentum = torch.zeros_like(weight).lerp_(weight.grad, 1 - config.muon_momentum)
+        update = _zeropower_via_newtonschulz(momentum, group["ns_coefficients"], 5, group["eps"])
+        for axis in direction.split("_"):
+            dim = {"row": 1, "col": 0}[axis]
+            denom = (update.float().square().sum(dim, keepdim=True) + 1e-8).sqrt()
+            update = (update / denom).to(update.dtype)
+        m, n = weight.shape
+        expected.append(weight.detach() * (1 - config.learning_rate * config.weight_decay)
+                        - config.learning_rate * (m / n) ** 0.5 * update.float())
+    optimizer.step()
+    for weight, target in zip((model.up.weight, model.down.weight), expected):
+        torch.testing.assert_close(weight, target, atol=1e-6, rtol=1e-5)
+
+
+def test_muon_plus_zero_gradient_and_invalid_direction():
+    model = TinyLM()
+    config = make_config(optimizer="muon_plus", weight_decay=0)
+    optimizer = configure_optimizer(model, config, "cpu")
+    before = model.up.weight.detach().clone()
+    model.up.weight.grad = torch.zeros_like(before)
+    optimizer.step()
+    torch.testing.assert_close(model.up.weight, before)
+    config.muon_plus_normalization = "unknown"
+    with pytest.raises(ValueError, match="muon_plus_normalization"):
+        config.validate_configuration()

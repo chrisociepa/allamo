@@ -118,6 +118,29 @@ torchrun --nnodes=2 --nproc-per-node=8 --rdzv-id=123 --rdzv-backend=c10d --rdzv-
 
 Note: in case your cluster does not have Infiniband interconnect prepend `NCCL_IB_DISABLE=1`.
 
+### Muon and Muon+
+
+Use `--optimizer muon` or `--optimizer muon_plus` with PyTorch 2.9+ for hidden
+linear weights. Other parameters still use AdamW. Both variants support single
+GPU, DDP and FSDP2 without CPU offload.
+
+[Muon+](https://arxiv.org/abs/2602.21545) normalizes the update after Newton-Schulz.
+To use the momentum and normalization from Algorithm 1, add these training flags
+(the learning rate is a starting point for tuning):
+
+```bash
+--optimizer muon_plus --muon_learning_rate 0.01 --no-muon_nesterov --muon_plus_normalization col_row
+```
+
+- `col_row` (default) normalizes columns first, then rows. Other orders are
+  `row_col`, `col` and `row`. Both optimizers enable Nesterov by default.
+- Muon+ scales the scheduled Muon learning rate by `sqrt(rows / columns)`.
+  The `--muon_adjust_lr_fn` setting applies only to plain Muon. Tune
+  `--muon_learning_rate` separately from the auxiliary AdamW learning rate.
+- Switching between Muon and Muon+ resets optimizer state on resume.
+  Resuming the same optimizer restores its saved parameter group settings,
+  including the normalization order.
+
 ### MFU and MTU
 
 During training, it is possible to calculate indicators such as Model Flops Utilization ([MFU](https://arxiv.org/abs/2204.02311)) and Model Time Utilization (MTU). To calculate MFU, you must specify the maximum declared number of FLOPs for the used GPU in the parameter `mfu_flops_peak`. For example, for the A100 40GB GPU with bfloat16/float16 precision, this value is `312e12`, or `165.2e12` for the RTX 4090. 

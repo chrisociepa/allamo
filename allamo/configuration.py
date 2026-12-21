@@ -8,6 +8,9 @@ from typing import List, Dict
 
 logger = logging.getLogger("AllamoConfiguration")
 
+MUON_PLUS_DIRECTIONS = ("col", "row", "col_row", "row_col")
+
+
 @dataclass
 class AllamoConfiguration:
 
@@ -42,6 +45,7 @@ class AllamoConfiguration:
     # Muon (optimizer='muon') updates hidden-layer matrices; the rest uses AdamW with the settings above
     muon_learning_rate: float = None # None: same as learning_rate
     muon_weight_decay: float = None # None: same as weight_decay
+    muon_plus_normalization: str = 'col_row'
     muon_momentum: float = 0.95
     muon_nesterov: bool = True
     muon_ns_steps: int = 5
@@ -168,17 +172,18 @@ class AllamoConfiguration:
         parser.add_argument('--gradient_accumulation_steps', type=int, help='Help simulating larger batch sizes')
         parser.add_argument('--num_train_epochs', type=int, help='Total number of training epochs to perform')
         parser.add_argument('--max_iters', type=int, help='Total number of training iterations')
-        parser.add_argument('--optimizer', type=str, choices=['adamw', 'muon'], help='adamw, or muon for hidden-layer matrices with AdamW for embeddings, lm_head, norms and biases')
+        parser.add_argument('--optimizer', type=str, choices=['adamw', 'muon', 'muon_plus'], help='adamw, muon or muon_plus for hidden-layer matrices with AdamW for embeddings, lm_head, norms and biases')
         parser.add_argument('--weight_decay', type=float, help='Max learning rate')
         parser.add_argument('--beta1', type=float, help='Adamw optimizer Beta1 param')
         parser.add_argument('--beta2', type=float, help='Adamw optimizer Beta2 param')
         parser.add_argument('--grad_clip', type=float, help='Clip gradients at this value. Disabled when 0.')
         parser.add_argument('--muon_learning_rate', type=float, help='Peak Muon learning rate, scheduled like learning_rate. Defaults to learning_rate')
         parser.add_argument('--muon_weight_decay', type=float, help='Muon weight decay. Defaults to weight_decay')
+        parser.add_argument('--muon_plus_normalization', choices=MUON_PLUS_DIRECTIONS, help='Normalization order after Newton-Schulz for Muon+ (default: col_row)')
         parser.add_argument('--muon_momentum', type=float, help='Muon momentum')
         parser.add_argument('--muon_nesterov', action=argparse.BooleanOptionalAction, default=None, help='Use Nesterov momentum in Muon')
         parser.add_argument('--muon_ns_steps', type=int, help='Number of Newton-Schulz iterations in Muon')
-        parser.add_argument('--muon_adjust_lr_fn', type=str, choices=['original', 'match_rms_adamw'], help='Muon learning rate adjustment per matrix shape. match_rms_adamw lets Muon reuse AdamW learning rate and weight decay')
+        parser.add_argument('--muon_adjust_lr_fn', type=str, choices=['original', 'match_rms_adamw'], help='Plain Muon only. Muon+ always uses sqrt(rows / columns). match_rms_adamw lets Muon reuse AdamW learning rate and weight decay')
 
         parser.add_argument('--adaptive_learning_rate', action='store_true', default=None, help='Whether to use adaptive learning rate')
         parser.add_argument('--learning_rate', type=float, help='Learning rate to start with')
@@ -284,9 +289,11 @@ class AllamoConfiguration:
     def validate_configuration(self):
         if self.training_type is None:
             raise ValueError("Training type must be specified")
-        if self.optimizer not in ('adamw', 'muon'):
+        if self.optimizer not in ('adamw', 'muon', 'muon_plus'):
             raise ValueError(f"Unsupported optimizer: {self.optimizer}")
-        if self.optimizer == 'muon':
+        if self.optimizer == 'muon_plus' and self.muon_plus_normalization not in MUON_PLUS_DIRECTIONS:
+            raise ValueError(f"Unsupported muon_plus_normalization: {self.muon_plus_normalization}")
+        if self.optimizer in ('muon', 'muon_plus'):
             if self.muon_adjust_lr_fn not in ('original', 'match_rms_adamw'):
                 raise ValueError(f"Unsupported muon_adjust_lr_fn: {self.muon_adjust_lr_fn}")
             if self.muon_learning_rate is not None and self.learning_rate <= 0:
