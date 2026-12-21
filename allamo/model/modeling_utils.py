@@ -149,7 +149,7 @@ class Attention(torch.nn.Module):
 
         v_kv_bt = v.transpose(1, 2).contiguous() if self.exclusive_self_attention and kv_x is None else None
         
-        if self.num_key_value_groups > 1:
+        if self.num_key_value_groups > 1 and not attention_version.supports_native_gqa(q, attn_mask):
             k = self.repeat_kv(k, self.num_key_value_groups)
             v = self.repeat_kv(v, self.num_key_value_groups)
         

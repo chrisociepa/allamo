@@ -18,7 +18,7 @@ from allamo.dataset.data_loader import AllamoDataLoader
 from allamo.metrics.metrics_logger import MetricsLogger
 from allamo.logging import configure_logger, logger
 from allamo.model.attentions import attention_version
-from allamo.optimizer.optimizer_utils import calculate_learning_rate
+from allamo.optimizer.optimizer_utils import apply_learning_rate, calculate_learning_rate, get_muon_learning_rate
 from allamo.parallelisms.fsdp2_utils import build_world_mesh
 from allamo.torch_utils import init_torch
 from allamo.train_utils import (
@@ -141,6 +141,8 @@ class BaseTrainer:
             logger.info(f"Cosing decay learning rate enabled. Currect learning rate: {lr}")
         else:
             logger.info(f"Using constant learning rate: {self.config.learning_rate}")
+        if self.config.optimizer == 'muon':
+            logger.info(f"Muon learning rate: {get_muon_learning_rate(self.config.learning_rate, self.config)} (peak), scheduled like AdamW")
     
     def trigger_gc(self):
         gc.collect()
@@ -164,14 +166,21 @@ class BaseTrainer:
         return self.train_ctx.iter_num <= self.config.max_iters
     
     def calculate_eta(self):
-        current_time = datetime.datetime.now()
-        elapsed_time = current_time - self.start_timestamp
-        elapsed_iters = self.train_ctx.iter_num - self.start_iter
-        if elapsed_iters < 1:
+        # Measured from the end of the second step, so the initial evaluation and warmup steps
+        # (e.g. torch.compile) are excluded, while later periodic evaluations are included
+        remaining = self.config.max_iters - self.train_ctx.iter_num
+        if remaining <= 0:
+            return '0:00:00'
+        measured = self.train_ctx.iter_num - self.start_iter - 1
+        if measured <= 0 or self.eta_start is None:
             return 'N/A'
-        avg_time_per_iter = elapsed_time.total_seconds() / elapsed_iters
-        eta_seconds = math.ceil(avg_time_per_iter * (self.config.max_iters - self.train_ctx.iter_num))
-        return format_seconds_as_time(eta_seconds)
+        seconds_per_step = (time.monotonic() - self.eta_start) / measured
+        return format_seconds_as_time(math.ceil(seconds_per_step * remaining))
+
+    @staticmethod
+    def get_num_samples(batch):
+        input_ids = batch["chosen_input_ids"] if "chosen_input_ids" in batch else batch["input_ids"]
+        return input_ids.size(0)
         
     def run_checkpoint_hook_program(self, hook_program, current_epoch, ckpt_file_name): 
         env_variables = {
@@ -699,12 +708,12 @@ class BaseTrainer:
         logger.info(f"Starting training (run id: {self.train_ctx.run_uuid}, world size: {self.train_ctx.world_size}, total batch size: {total_batch_size})")
         self.start_iter = self.train_ctx.iter_num
         self.start_timestamp = datetime.datetime.now()
+        self.eta_start = None
         current_epoch = self.train_dataloader.epoch
         current_num_loaded_files = self.train_dataloader.get_num_loaded_files()
         iter_metrics = torch.zeros(12).to(self.config.device)
-        gas = self.config.gradient_accumulation_steps
-        next_batch = self.train_dataloader.get_batch() # fetch the very first batch
-        while self.has_next_iter_to_perform():
+        next_batch = self.train_dataloader.get_train_batch() # fetch the very first batch
+        while next_batch is not None and self.has_next_iter_to_perform():
             if current_epoch < self.train_dataloader.epoch:
                 ckpt_file_name = f'epoch_{current_epoch}'
                 self.save_checkpoint(ckpt_file_name, model_only=True, epoch_ckpt=True)
@@ -743,7 +752,15 @@ class BaseTrainer:
             # before the first backward pass. Only the first micro-batch of the next step is
             # prefetched ahead (below), which keeps the checkpointed dataloader offset unchanged.
             mfu_excluded_time = time.time()
-            micro_batches = [next_batch] + [self.train_dataloader.get_batch() for _ in range(gas - 1)]
+            micro_batches = [next_batch]
+            for _ in range(self.config.gradient_accumulation_steps - 1):
+                micro_batch = self.train_dataloader.get_train_batch()
+                if micro_batch is None:
+                    break # the last step of the last epoch can be shorter
+                micro_batches.append(micro_batch)
+            gas = len(micro_batches)
+            # samples per rank in this step; smaller than batch_size * gradient_accumulation_steps only in the last step
+            step_samples = sum(self.get_num_samples(b) for b in micro_batches)
             next_batch = None
             global_loss_denominator = self.compute_global_loss_denominator(micro_batches)
             batch_mfu_excluded_time += time.time() - mfu_excluded_time
@@ -775,7 +792,7 @@ class BaseTrainer:
                 
                 if last_gas_step:
                     # immediately async prefetch next batch while model is doing the forward pass on the GPU
-                    next_batch = self.train_dataloader.get_batch()
+                    next_batch = self.train_dataloader.get_train_batch()
                 batch_mfu_excluded_time += time.time() - mfu_excluded_time
                 
                 # backward pass, with gradient scaling
@@ -794,8 +811,7 @@ class BaseTrainer:
             lr = calculate_learning_rate(self.train_ctx, self.config)
             if self.config.adaptive_learning_rate:
                 lr = lr * math.sqrt(iter_metrics[1].item() / total_tokens_per_iter)
-            for param_group in self.optimizer.param_groups:
-                param_group['lr'] = lr
+            muon_lr = apply_learning_rate(self.optimizer, lr, self.config)
             
             if self.train_ctx.master_process:
                 # FIXME: CPU-GPU sync point, could be done when logging metrics
@@ -808,6 +824,14 @@ class BaseTrainer:
             # flush the gradients as soon as we can, no need for this memory anymore
             self.optimizer.zero_grad(set_to_none=True)
             fwdbwd_time = time.time() - fwdbwd_time - batch_mfu_excluded_time
+
+            if self.train_ctx.iter_num == self.start_iter + 1:
+                self.eta_start = time.monotonic()
+            if self.device_type == 'cuda' and self.train_ctx.master_process and self.train_ctx.iter_num == self.start_iter + 4:
+                logger.info(
+                    f"CUDA peak memory after 5 steps: {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB allocated, "
+                    f"{torch.cuda.max_memory_reserved() / 2**30:.2f} GiB reserved"
+                )
 
             if self.should_log_metrics():
                 iter_time = time.time() - timer
@@ -827,16 +851,18 @@ class BaseTrainer:
                 total_loss = lossf + draft_lossf * self.draft_loss_scaling_factor
                 grad_norm = iter_metrics[4].item() / self.dp_world_size
                 if self.config.mfu_flops_peak > 0 and self.train_ctx.iter_num > self.start_iter:
-                    mfu = estimate_mfu(self.model_num_params, self.config, self.config.batch_size * self.config.gradient_accumulation_steps, fwdbwd_time)
+                    mfu = estimate_mfu(self.model_num_params, self.config, step_samples, fwdbwd_time)
                     mfu_str = f'{mfu*100:.2f}%'
                 else:
                     mfu = -1.0
                     mfu_str = 'n/a'
                 mtu = fwdbwd_time/iter_time # model time utilization
+                step_tokens = self.config.block_size * step_samples * self.dp_world_size
                 iter_time_ms = iter_time * 1000
                 logger.info(
                     f"iter {self.train_ctx.iter_num:,}: loss {lossf:.4f}, ppl {ppl:.4f}, acc {accuracy:.4f}, "
                     f"iter time {iter_time_ms:.2f}ms, tokens {self.train_ctx.processed_tokens:,}, lr {lr:.8f}, "
+                    + (f"muon lr {muon_lr:.8f}, " if self.config.optimizer == 'muon' else "") +
                     f"mfu {mfu_str}, mtu {mtu*100:.2f}%, epoch {self.train_dataloader.epoch}, "
                     f"ETA: {self.calculate_eta()}"
                 )
@@ -864,8 +890,8 @@ class BaseTrainer:
                         "train/grad_norm": grad_norm,
                         "train/lr": lr,
                         "train/mtu": mtu,
-                        "train/tokens_per_sec": (total_tokens_per_iter/iter_time),
-                        "train/tokens_per_gpu_per_sec": (total_tokens_per_iter/self.train_ctx.world_size/iter_time),
+                        "train/tokens_per_sec": (step_tokens/iter_time),
+                        "train/tokens_per_gpu_per_sec": (step_tokens/self.train_ctx.world_size/iter_time),
                         "train/tokens": self.train_ctx.processed_tokens,
                         "train/epoch": self.train_dataloader.epoch,
                         "train/best_loss": self.train_ctx.best_train_loss,
@@ -874,6 +900,8 @@ class BaseTrainer:
                     }
                     if mfu > 0:
                         metrics['train/mfu'] = mfu
+                    if self.config.optimizer == 'muon':
+                        metrics['train/muon_lr'] = muon_lr
                     if dflash_metrics:
                         metrics['train/draft_loss'] = draft_lossf
                         metrics['train/draft_acc'] = draft_accuracy

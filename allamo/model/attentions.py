@@ -82,6 +82,11 @@ def _make_diffusion_mask_with_docs_fn(T: int, q_len: int,
 
     return diffusion_mask
 
+@lru_cache(maxsize=1)
+def _sdpa_supports_gqa():
+    # enable_gqa was added to scaled_dot_product_attention in PyTorch 2.5
+    return torch.torch_version.TorchVersion(torch.__version__) >= (2, 5)
+
 @lru_cache(maxsize=32)
 def _create_block_mask_cached(mask, b, h, q_len, kv_len, device="cuda"):
     assert _flex_attn_impl_module is not None, "FlexAttention module not initialized"
@@ -216,6 +221,20 @@ class AttentionVersion(torch.nn.Module):
         else:
             raise Exception('Unsupported attention version!')
     
+    def supports_native_gqa(self, q: torch.Tensor, attn_mask: Optional[torch.Tensor]) -> bool:
+        """
+        Whether K/V with fewer heads than Q can be passed directly, without repeating them.
+        SDPA has fast GQA kernels (flash, cuDNN) only for fp16/bf16 without a custom mask;
+        otherwise it falls back to the math kernel, which is much slower and memory hungry
+        than repeating K/V and using the memory-efficient kernel.
+        """
+        return (
+            self.version == 'sdpa'
+            and attn_mask is None
+            and q.dtype in (torch.float16, torch.bfloat16)
+            and _sdpa_supports_gqa()
+        )
+
     def apply(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attn_mask: Optional[torch.Tensor], seq_lens: Optional[torch.Tensor], dropout: float = 0.0, sliding_window: int = None) -> torch.Tensor:
         if self.version == 'eager':
             return self.eager(q, k, v, attn_mask, dropout)
@@ -253,6 +272,8 @@ class AttentionVersion(torch.nn.Module):
     
     def sdpa(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, attn_mask: Optional[torch.Tensor], dropout: float = 0.0) -> torch.Tensor:
         # efficient attention using SDPA: (B, nh, T, hs) -> (B, nh, T, hs)
+        # K/V may have fewer heads than Q (GQA/MQA), see supports_native_gqa()
+        gqa_kwargs = dict(enable_gqa=True) if q.size(1) != k.size(1) else {}
         y = torch.nn.functional.scaled_dot_product_attention(
             q,
             k,
@@ -260,6 +281,7 @@ class AttentionVersion(torch.nn.Module):
             attn_mask=attn_mask,
             dropout_p=dropout if self.training else 0,
             is_causal=attn_mask is None,
+            **gqa_kwargs,
         )
         return y.transpose(1, 2)
 

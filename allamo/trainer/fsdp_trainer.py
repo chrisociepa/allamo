@@ -75,8 +75,9 @@ class FSDPTrainer(BaseTrainer):
                 
                 logger.info("model.configure_optimizers")
                 self.optimizer = configure_optimizer(self.model, self.config, self.device_type)
-                logger.info("checkpoint_manager.load_distributed_optimizer_checkpoint")
-                self.checkpoint_manager.load_distributed_optimizer_checkpoint(self.model, self.optimizer)
+                if self.checkpoint_manager.should_load_optimizer_state():
+                    logger.info("checkpoint_manager.load_distributed_optimizer_checkpoint")
+                    self.checkpoint_manager.load_distributed_optimizer_checkpoint(self.model, self.optimizer)
                 logger.info("ready")
             else:
                 model.to_empty(device=init_device)
@@ -87,7 +88,8 @@ class FSDPTrainer(BaseTrainer):
                 self.model = parallelize_model_with_fsdp1(model, self.config, self.config.gradient_checkpointing)
                 
                 self.optimizer = configure_optimizer(self.model, self.config, self.device_type)
-                self.load_optimizer_checkpoint(self.model, self.optimizer)
+                if self.checkpoint_manager.should_load_optimizer_state():
+                    self.load_optimizer_checkpoint(self.model, self.optimizer)
                 
         # initialize a GradScaler only for FSDP's built-in mixed precision with fp16
         self.scaler = torch.amp.GradScaler(self.device_type, enabled=(self.config.dtype == 'float16'))
@@ -157,5 +159,6 @@ class FSDPTrainer(BaseTrainer):
             return super().clip_grad_norm()
             
     def close(self):
+        self.metrics_logger.close()
         dist.barrier()
         dist.destroy_process_group()
