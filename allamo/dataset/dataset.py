@@ -107,14 +107,12 @@ class AllamoDataset:
         if isinstance(data, torch.Tensor):
             if len(data) < 2:
                 return None
-            self.num_samples = (len(data) + self.sample_size - 1) // self.sample_size
+            # Share the boundary token so each next-token target is scored once.
+            num_targets = len(data) - 1
+            self.num_samples = (num_targets + self.block_size - 1) // self.block_size
             rank = self.rank if self.rank < self.num_samples else 0
-            samples = [data[i:i + self.sample_size]
-                       for i in range(rank * self.sample_size, len(data), self.world_size * self.sample_size)]
-            # A lone final token needs the preceding token as input.
-            if len(samples[-1]) == 1:
-                samples[-1] = data[-2:]
-            return samples
+            return [data[i:i + self.sample_size]
+                    for i in range(rank * self.block_size, num_targets, self.world_size * self.block_size)]
         if not isinstance(data, list) or not data:
             return None
         self.num_samples = len(data)

@@ -80,12 +80,14 @@ def make_trainer(config):
 
 def test_continuous_validation_weights_partial_window_and_batch(tmp_path):
     np.array([0, 0, 0, 0, 0, 0, 0, 1], dtype=np.uint16).tofile(tmp_path / 'val.bin')
-    trainer = make_trainer(config_for(tmp_path, eval_only=True, eval_interval=0))
-    expected_loss = torch.nn.functional.softplus(torch.tensor(-1.0)).item() + 1 / 5
+    config = config_for(tmp_path, eval_only=True, eval_interval=0)
+    config.batch_size = 3  # Four windows leave a partial final batch.
+    trainer = make_trainer(config)
+    expected_loss = torch.nn.functional.softplus(torch.tensor(-1.0)).item() + 1 / 7
     for _ in range(2):
         loss, tokens, accuracy = trainer.evaluate_val_loss()
-        assert tokens.item() == 5
-        assert accuracy.item() == pytest.approx(4 / 5)
+        assert tokens.item() == 7
+        assert accuracy.item() == pytest.approx(6 / 7)
         assert loss.item() == pytest.approx(expected_loss)
         assert trainer.model.training
 
@@ -104,6 +106,28 @@ def test_periodic_validation_requires_data_and_positive_interval(tmp_path):
     config.eval_interval = 2
     config.dataset_validation_dir = None
     assert not make_trainer(config).should_evaluate()
+
+
+@pytest.mark.parametrize('world_size', [1, 2])
+def test_continuous_validation_covers_each_pair_once_per_file(tmp_path, world_size):
+    # Four full windows, two full windows plus a remainder, and one short window.
+    np.arange(9, dtype=np.uint16).tofile(tmp_path / 'a.bin')
+    torch.save(torch.arange(10, 16), tmp_path / 'b.pt')
+    torch.save(torch.tensor([20, 21]), tmp_path / 'c.pt')
+    config = config_for(tmp_path, eval_iters=0)
+    pairs = []
+    for rank in range(world_size):
+        loader = AllamoDataLoader(config, train_split=False, rank=rank, world_size=world_size)
+        counts = []
+        for batch, count in loader.iter_validation_batches():
+            counts.append(count)
+            inputs = batch['input_ids'][:count]
+            targets = batch['target_ids'][:count]
+            valid = targets != config.ignore_index
+            pairs.extend(zip(inputs[valid].tolist(), targets[valid].tolist()))
+        if world_size == 2:
+            assert counts == ([2, 2, 1] if rank == 0 else [2, 1, 0])
+    assert sorted(pairs) == [(i, i + 1) for i in [*range(8), *range(10, 15), 20]]
 
 
 def test_continuous_validation_keeps_lone_final_token(tmp_path):
