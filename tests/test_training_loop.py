@@ -9,6 +9,14 @@ from allamo.trainer.simple_trainer import SimpleTrainer
 from allamo.training_context import TrainingContext
 
 
+def test_get_num_samples_counts_both_sequences_in_each_dpo_pair():
+    batch = {
+        "chosen_input_ids": torch.zeros((3, 8), dtype=torch.long),
+        "rejected_input_ids": torch.zeros((3, 8), dtype=torch.long),
+    }
+    assert SimpleTrainer.get_num_samples(batch) == 6
+
+
 def make_trainer(tmp_path, **kwargs):
     samples = [np.arange(i, i + 9, dtype=np.int32) for i in range(7)]
     joblib.dump(samples, tmp_path / "input.alm")

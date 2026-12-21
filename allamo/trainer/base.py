@@ -179,8 +179,9 @@ class BaseTrainer:
 
     @staticmethod
     def get_num_samples(batch):
-        input_ids = batch["chosen_input_ids"] if "chosen_input_ids" in batch else batch["input_ids"]
-        return input_ids.size(0)
+        if "chosen_input_ids" in batch:
+            return batch["chosen_input_ids"].size(0) + batch["rejected_input_ids"].size(0)
+        return batch["input_ids"].size(0)
         
     def run_checkpoint_hook_program(self, hook_program, current_epoch, ckpt_file_name): 
         env_variables = {
@@ -759,7 +760,7 @@ class BaseTrainer:
                     break # the last step of the last epoch can be shorter
                 micro_batches.append(micro_batch)
             gas = len(micro_batches)
-            # samples per rank in this step; smaller than batch_size * gradient_accumulation_steps only in the last step
+            # Count sequences per rank for throughput and MFU, including both sides of each DPO pair.
             step_samples = sum(self.get_num_samples(b) for b in micro_batches)
             next_batch = None
             global_loss_denominator = self.compute_global_loss_denominator(micro_batches)
