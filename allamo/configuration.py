@@ -45,7 +45,8 @@ class AllamoConfiguration:
     # Muon (optimizer='muon') updates hidden-layer matrices; the rest uses AdamW with the settings above
     muon_learning_rate: float = None # None: same as learning_rate
     muon_weight_decay: float = None # None: same as weight_decay
-    muon_plus_normalization: str = 'col_row'
+    muon_plus_normalization: str = 'row_col'
+    muon_plus_preserve_norm: bool = True
     muon_momentum: float = 0.95
     muon_nesterov: bool = True
     muon_ns_steps: int = 5
@@ -179,11 +180,12 @@ class AllamoConfiguration:
         parser.add_argument('--grad_clip', type=float, help='Clip gradients at this value. Disabled when 0.')
         parser.add_argument('--muon_learning_rate', type=float, help='Peak Muon learning rate, scheduled like learning_rate. Defaults to learning_rate')
         parser.add_argument('--muon_weight_decay', type=float, help='Muon weight decay. Defaults to weight_decay')
-        parser.add_argument('--muon_plus_normalization', choices=MUON_PLUS_DIRECTIONS, help='Normalization order after Newton-Schulz for Muon+ (default: col_row)')
+        parser.add_argument('--muon_plus_normalization', choices=MUON_PLUS_DIRECTIONS, help='Normalization order after Newton-Schulz for Muon+ (default: row_col)')
+        parser.add_argument('--muon_plus_preserve_norm', action=argparse.BooleanOptionalAction, default=None, help='Restore the Frobenius norm after Muon+ normalization (default: enabled)')
         parser.add_argument('--muon_momentum', type=float, help='Muon momentum')
         parser.add_argument('--muon_nesterov', action=argparse.BooleanOptionalAction, default=None, help='Use Nesterov momentum in Muon')
         parser.add_argument('--muon_ns_steps', type=int, help='Number of Newton-Schulz iterations in Muon')
-        parser.add_argument('--muon_adjust_lr_fn', type=str, choices=['original', 'match_rms_adamw'], help='Plain Muon only. Muon+ always uses sqrt(rows / columns). match_rms_adamw lets Muon reuse AdamW learning rate and weight decay')
+        parser.add_argument('--muon_adjust_lr_fn', type=str, choices=['original', 'match_rms_adamw', 'paper'], help='Muon LR scaling. Use paper for Muon+ sqrt(rows / columns) scaling')
 
         parser.add_argument('--adaptive_learning_rate', action='store_true', default=None, help='Whether to use adaptive learning rate')
         parser.add_argument('--learning_rate', type=float, help='Learning rate to start with')
@@ -294,8 +296,10 @@ class AllamoConfiguration:
         if self.optimizer == 'muon_plus' and self.muon_plus_normalization not in MUON_PLUS_DIRECTIONS:
             raise ValueError(f"Unsupported muon_plus_normalization: {self.muon_plus_normalization}")
         if self.optimizer in ('muon', 'muon_plus'):
-            if self.muon_adjust_lr_fn not in ('original', 'match_rms_adamw'):
+            if self.muon_adjust_lr_fn not in ('original', 'match_rms_adamw', 'paper'):
                 raise ValueError(f"Unsupported muon_adjust_lr_fn: {self.muon_adjust_lr_fn}")
+            if self.optimizer == 'muon' and self.muon_adjust_lr_fn == 'paper':
+                raise ValueError("muon_adjust_lr_fn=paper requires optimizer=muon_plus")
             if self.muon_learning_rate is not None and self.learning_rate <= 0:
                 raise ValueError("muon_learning_rate requires a positive learning_rate, which sets the schedule scale")
     

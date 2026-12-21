@@ -24,10 +24,17 @@ def _orthogonalize(update: torch.Tensor, group: dict) -> torch.Tensor:
         # Accumulate norms in FP32 without materializing a full FP32 matrix.
         direction = group.get("muon_plus_normalization")
         if direction:
+            preserve = group.get("muon_plus_preserve_norm", False)
+            if preserve:
+                before = torch.linalg.vector_norm(result, dtype=torch.float32)
             for axis in direction.split("_"):
                 dim = {"col": 0, "row": 1}[axis]
                 norms = torch.linalg.vector_norm(result, dim=dim, keepdim=True, dtype=torch.float32)
                 result.mul_(norms.square_().add_(1e-8).rsqrt_())
+            if preserve:
+                # Match the measured norm even for approximate polar factors and zero rows.
+                after = torch.linalg.vector_norm(result, dtype=torch.float32)
+                result.mul_(before / after.clamp_min_(1e-30))
         return result
 
     if not isinstance(update, DTensor):
@@ -72,7 +79,7 @@ class Muon(torch.optim.Muon):
                 buf.lerp_(grad, 1 - momentum)
                 update = grad.lerp(buf, momentum) if group["nesterov"] else buf
                 update = _orthogonalize(update, group)
-                if group.get("muon_plus_normalization"):
+                if group.get("muon_plus_normalization") and group["adjust_lr_fn"] is None:
                     # Unlike PyTorch's "original", the paper also scales down wide matrices.
                     adjusted_lr = lr * math.sqrt(param.size(0) / param.size(1))
                 else:

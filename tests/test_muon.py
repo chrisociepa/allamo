@@ -277,7 +277,8 @@ def test_muon_plus_matches_algorithm_1(direction):
 
     torch.manual_seed(7)
     model = TinyLM()
-    config = make_config(optimizer="muon_plus", muon_plus_normalization=direction, muon_nesterov=False)
+    config = make_config(optimizer="muon_plus", muon_plus_normalization=direction, muon_nesterov=False,
+                         muon_plus_preserve_norm=False, muon_adjust_lr_fn="paper")
     optimizer = configure_optimizer(model, config, "cpu")
     group = optimizer.param_groups[0]
     expected = []
@@ -308,3 +309,29 @@ def test_muon_plus_zero_gradient_and_invalid_direction():
     config.muon_plus_normalization = "unknown"
     with pytest.raises(ValueError, match="muon_plus_normalization"):
         config.validate_configuration()
+
+
+@pytest.mark.parametrize("scaling", ["match_rms_adamw", "original"])
+@pytest.mark.parametrize("direction", ["row_col", "col_row"])
+def test_muon_plus_preserves_muon_step_norm(scaling, direction):
+    torch.manual_seed(42)
+    model = TinyLM()
+    model.up = torch.nn.Linear(8, 32, bias=False)
+    model.down = torch.nn.Linear(32, 8, bias=False)
+    reference = copy.deepcopy(model)
+    config = make_config(weight_decay=0, muon_adjust_lr_fn=scaling)
+    plain = configure_optimizer(reference, config, "cpu")
+    config.optimizer = "muon_plus"
+    assert config.muon_plus_normalization == "row_col"
+    config.muon_plus_normalization = direction
+    plus = configure_optimizer(model, config, "cpu")
+    originals = [model.up.weight.detach().clone(), model.down.weight.detach().clone()]
+    for a, b in [(model.up, reference.up), (model.down, reference.down)]:
+        a.weight.grad = b.weight.grad = torch.randn_like(a.weight)
+    plain.step()
+    plus.step()
+    for initial, a, b in zip(originals, (model.up, model.down), (reference.up, reference.down)):
+        actual, expected = initial - a.weight, initial - b.weight
+        # The normalized update is rounded to bf16 before being applied.
+        torch.testing.assert_close(actual.norm(), expected.norm(), rtol=0.005, atol=0)
+        assert not torch.allclose(actual, expected)

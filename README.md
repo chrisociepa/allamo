@@ -125,21 +125,29 @@ linear weights. Other parameters still use AdamW. Both variants support single
 GPU, DDP and FSDP2 without CPU offload.
 
 [Muon+](https://arxiv.org/abs/2602.21545) normalizes the update after Newton-Schulz.
-To use the momentum and normalization from Algorithm 1, add these training flags
-(the learning rate is a starting point for tuning):
+To compare against an existing Muon run, change only `--optimizer` to
+`muon_plus`. Keep the same learning rate, momentum and LR adjustment.
 
-```bash
---optimizer muon_plus --muon_learning_rate 0.01 --no-muon_nesterov --muon_plus_normalization col_row
-```
-
-- `col_row` (default) normalizes columns first, then rows. Other orders are
-  `row_col`, `col` and `row`. Both optimizers enable Nesterov by default.
-- Muon+ scales the scheduled Muon learning rate by `sqrt(rows / columns)`.
-  The `--muon_adjust_lr_fn` setting applies only to plain Muon. Tune
-  `--muon_learning_rate` separately from the auxiliary AdamW learning rate.
+- `--muon_plus_normalization row_col` (default) normalizes rows first, then
+  columns. Other choices are `col_row`, `col` and `row`.
+- By default, Muon+ restores each matrix's pre-normalization Frobenius norm
+  up to bf16 rounding (Table 19). This preserves the magnitude of the Muon
+  step before weight decay for the same gradients, momentum and LR scaling.
+  Use `--no-muon_plus_preserve_norm` to skip this step.
+- Both optimizers default to Nesterov and `--muon_adjust_lr_fn match_rms_adamw`.
+  Muon+ also supports `paper`, which scales LR by `sqrt(rows / columns)`.
+  This differs from PyTorch's `original` for wide matrices.
 - Switching between Muon and Muon+ resets optimizer state on resume.
   Resuming the same optimizer restores its saved parameter group settings,
-  including the normalization order.
+  including the normalization order, norm preservation and LR scaling.
+
+For the momentum, normalization and scaling in Algorithm 1, use these flags
+and tune the Muon learning rate separately from AdamW:
+
+```bash
+--optimizer muon_plus --no-muon_nesterov --no-muon_plus_preserve_norm \
+  --muon_adjust_lr_fn paper --muon_plus_normalization row_col --muon_learning_rate 0.01
+```
 
 ### MFU and MTU
 

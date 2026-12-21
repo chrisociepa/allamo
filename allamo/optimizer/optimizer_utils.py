@@ -104,7 +104,9 @@ def configure_muon_optimizer(model: BaseModel, config: AllamoConfiguration, devi
     optim_groups = [g for g in optim_groups if g['params']]
     if muon_params and config.optimizer == 'muon_plus':
         optim_groups[0]['muon_plus_normalization'] = config.muon_plus_normalization
-        logger.info(f"Muon+ normalization: {config.muon_plus_normalization}, LR scaled by sqrt(rows / columns)")
+        optim_groups[0]['muon_plus_preserve_norm'] = config.muon_plus_preserve_norm
+        logger.info(f"Muon+ normalization: {config.muon_plus_normalization}, "
+                    f"preserve norm: {config.muon_plus_preserve_norm}, LR scaling: {config.muon_adjust_lr_fn}")
     logger.info(f"Muon parameter tensors: {len(muon_params):,}, with {sum(p.numel() for p in muon_params):,} parameters")
     logger.info(f"AdamW decayed parameter tensors: {len(decay_params):,}, with {sum(p.numel() for p in decay_params):,} parameters")
     logger.info(f"AdamW non-decayed parameter tensors: {len(nodecay_params):,}, with {sum(p.numel() for p in nodecay_params):,} parameters")
@@ -118,7 +120,8 @@ def configure_muon_optimizer(model: BaseModel, config: AllamoConfiguration, devi
         momentum=config.muon_momentum,
         nesterov=config.muon_nesterov,
         ns_steps=config.muon_ns_steps,
-        adjust_lr_fn=config.muon_adjust_lr_fn if config.optimizer == 'muon' else None,
+        # PyTorch accepts only its own scaling modes. None marks paper scaling for Muon+.
+        adjust_lr_fn=None if config.muon_adjust_lr_fn == 'paper' else config.muon_adjust_lr_fn,
     )
     adamw_kwargs = dict(lr=config.learning_rate, betas=(config.beta1, config.beta2), **get_fused_adamw_args(device_type))
     logger.info(f"Using Muon with auxiliary AdamW. Muon settings: {muon_kwargs}")
