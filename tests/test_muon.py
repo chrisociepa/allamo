@@ -188,9 +188,14 @@ def test_checkpoint_manager_skips_state_of_other_optimizer(tmp_path):
     manager = CheckpointManager(make_config(), SimpleNamespace(master_process=True), None, get_model_spec('bielik2'))
     assert not manager.should_load_optimizer_state()
     manager.checkpoint_name = 'ckpt'
-    for saved, expected in ((None, True), ('muon', True), ('adamw', False)):
+    for saved, expected in ((None, True), ('muon', True), ('muon_plus', True), ('adamw', False)):
         manager.checkpoint_optimizer = saved
         assert manager.should_load_optimizer_state() is expected
+    manager.config.optimizer = 'muon_plus'
+    manager.checkpoint_optimizer = 'muon'
+    assert manager.should_load_optimizer_state()
+    manager.config.optimizer = 'adamw'
+    assert not manager.should_load_optimizer_state()
 
 
 def _free_port():
@@ -241,6 +246,18 @@ def _fsdp2_worker(rank, world_size, port, out_dir, kind):
         resumed, resumed_optimizer = build()
         manager.load_distributed_model_checkpoint_from(resumed, out_dir, 'test')
         manager.load_distributed_optimizer_checkpoint_from(resumed, resumed_optimizer, out_dir, 'test')
+        config.optimizer = "muon_plus" if kind == "muon" else "muon"
+        config.muon_adjust_lr_fn = "paper"
+        switched, switched_optimizer = build()
+        manager.load_distributed_model_checkpoint_from(switched, out_dir, 'test')
+        manager.load_distributed_optimizer_checkpoint_from(switched, switched_optimizer, out_dir, 'test')
+        group = switched_optimizer.param_groups[0]
+        assert group.get("muon_plus_normalization") == ("row_col" if kind == "muon" else None)
+        assert group["muon_lr_scaling"] == "paper"
+        for a, b in zip(resumed.parameters(), switched.parameters()):
+            for key, value in resumed_optimizer.state[a].items():
+                torch.testing.assert_close(switched_optimizer.state[b][key], value, atol=0, rtol=0)
+        run(switched, switched_optimizer, range(2, 3))
         run(resumed, resumed_optimizer, range(2, 4))
         torch.save((full_params(model), full_params(resumed)), os.path.join(out_dir, f'result_{rank}.pt'))
     finally:
@@ -335,3 +352,40 @@ def test_muon_plus_preserves_muon_step_norm(scaling, direction):
         # The normalized update is rounded to bf16 before being applied.
         torch.testing.assert_close(actual.norm(), expected.norm(), rtol=0.005, atol=0)
         assert not torch.allclose(actual, expected)
+
+
+@pytest.mark.parametrize("source", ["muon", "muon_plus"])
+@pytest.mark.parametrize("target", ["muon", "muon_plus"])
+def test_resume_keeps_buffers_and_uses_current_muon_config(source, target):
+    model = TinyLM()
+    old = configure_optimizer(model, make_config(optimizer=source, muon_adjust_lr_fn="paper"), "cpu")
+    tiny_loss(model, 1).backward()
+    old.step()
+    saved = copy.deepcopy(old.state_dict())
+    config = make_config(optimizer=target, muon_momentum=0.8, muon_nesterov=False, muon_ns_steps=3,
+                         muon_plus_normalization="col", muon_plus_preserve_norm=False,
+                         muon_adjust_lr_fn="original", muon_weight_decay=0.02)
+    new = configure_optimizer(model, config, "cpu")
+    expected = new.state_dict()["param_groups"]
+    new.load_state_dict(saved)
+    assert new.state_dict()["param_groups"] == expected
+    torch.testing.assert_close(new.state_dict()["state"], saved["state"], atol=0, rtol=0)
+    assert saved["param_groups"][0]["muon_lr_scaling"] == "paper"
+
+
+def test_muon_none_scaling_is_original_even_with_normalization():
+    from allamo.optimizer.muon import Muon
+
+    grad = torch.randn(4, 16)
+    results = []
+    for scaling in (None, "original", "paper"):
+        param = torch.nn.Parameter(torch.zeros_like(grad))
+        group = dict(params=[param], muon_plus_normalization="row_col")
+        if scaling == "paper":
+            group["muon_lr_scaling"] = "paper"
+        optimizer = Muon([group], adjust_lr_fn="original" if scaling == "original" else None)
+        param.grad = grad
+        optimizer.step()
+        results.append(param.detach())
+    torch.testing.assert_close(results[0], results[1], rtol=0, atol=0)
+    torch.testing.assert_close(results[2], results[0] / 2, rtol=0, atol=0)

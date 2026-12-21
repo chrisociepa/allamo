@@ -120,11 +120,15 @@ def configure_muon_optimizer(model: BaseModel, config: AllamoConfiguration, devi
         momentum=config.muon_momentum,
         nesterov=config.muon_nesterov,
         ns_steps=config.muon_ns_steps,
-        # PyTorch accepts only its own scaling modes. None marks paper scaling for Muon+.
-        adjust_lr_fn=None if config.muon_adjust_lr_fn == 'paper' else config.muon_adjust_lr_fn,
+        adjust_lr_fn=config.muon_adjust_lr_fn,
     )
     adamw_kwargs = dict(lr=config.learning_rate, betas=(config.beta1, config.beta2), **get_fused_adamw_args(device_type))
     logger.info(f"Using Muon with auxiliary AdamW. Muon settings: {muon_kwargs}")
+    if config.muon_adjust_lr_fn == 'paper':
+        # PyTorch 2.9 does not accept spectral_unclamped in the constructor.
+        muon_kwargs.pop('adjust_lr_fn')
+        if muon_params:
+            optim_groups[0]['muon_lr_scaling'] = 'paper'
     return MuonWithAuxAdamW(optim_groups, muon_kwargs=muon_kwargs, adamw_kwargs=adamw_kwargs)
 
 def get_muon_learning_rate(lr: float, config: AllamoConfiguration):

@@ -185,7 +185,7 @@ class AllamoConfiguration:
         parser.add_argument('--muon_momentum', type=float, help='Muon momentum')
         parser.add_argument('--muon_nesterov', action=argparse.BooleanOptionalAction, default=None, help='Use Nesterov momentum in Muon')
         parser.add_argument('--muon_ns_steps', type=int, help='Number of Newton-Schulz iterations in Muon')
-        parser.add_argument('--muon_adjust_lr_fn', type=str, choices=['original', 'match_rms_adamw', 'paper'], help='Muon LR scaling. Use paper for Muon+ sqrt(rows / columns) scaling')
+        parser.add_argument('--muon_adjust_lr_fn', type=str, choices=['original', 'match_rms_adamw', 'paper'], help='Muon LR scaling. Use paper for sqrt(rows / columns) scaling')
 
         parser.add_argument('--adaptive_learning_rate', action='store_true', default=None, help='Whether to use adaptive learning rate')
         parser.add_argument('--learning_rate', type=float, help='Learning rate to start with')
@@ -298,8 +298,6 @@ class AllamoConfiguration:
         if self.optimizer in ('muon', 'muon_plus'):
             if self.muon_adjust_lr_fn not in ('original', 'match_rms_adamw', 'paper'):
                 raise ValueError(f"Unsupported muon_adjust_lr_fn: {self.muon_adjust_lr_fn}")
-            if self.optimizer == 'muon' and self.muon_adjust_lr_fn == 'paper':
-                raise ValueError("muon_adjust_lr_fn=paper requires optimizer=muon_plus")
             if self.muon_learning_rate is not None and self.learning_rate <= 0:
                 raise ValueError("muon_learning_rate requires a positive learning_rate, which sets the schedule scale")
     

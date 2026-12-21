@@ -135,11 +135,14 @@ To compare against an existing Muon run, change only `--optimizer` to
   step before weight decay for the same gradients, momentum and LR scaling.
   Use `--no-muon_plus_preserve_norm` to skip this step.
 - Both optimizers default to Nesterov and `--muon_adjust_lr_fn match_rms_adamw`.
-  Muon+ also supports `paper`, which scales LR by `sqrt(rows / columns)`.
+  Both support `paper`, which scales LR by `sqrt(rows / columns)`.
   This differs from PyTorch's `original` for wide matrices.
-- Switching between Muon and Muon+ resets optimizer state on resume.
-  Resuming the same optimizer restores its saved parameter group settings,
-  including the normalization order, norm preservation and LR scaling.
+- Resuming with either Muon variant restores momentum and auxiliary AdamW
+  state from either variant when the parameter group layout matches.
+  The current configuration controls Muon normalization, norm preservation,
+  LR scaling, momentum coefficient, Nesterov, Newton-Schulz steps and weight
+  decay. The trainer applies its LR schedule at each step.
+  Switching to or from standalone AdamW still resets optimizer state.
 
 For the momentum, normalization and scaling in Algorithm 1, use these flags
 and tune the Muon learning rate separately from AdamW:

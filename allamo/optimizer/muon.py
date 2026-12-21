@@ -53,7 +53,10 @@ class Muon(torch.optim.Muon):
 
     @torch.no_grad()
     def step(self, closure=None):
-        if not self._has_dtensor_params() and not any(g.get("muon_plus_normalization") for g in self.param_groups):
+        if not self._has_dtensor_params() and not any(
+            g.get("muon_plus_normalization") or g.get("muon_lr_scaling") == "paper"
+            for g in self.param_groups
+        ):
             return super().step(closure)
 
         loss = None
@@ -79,7 +82,7 @@ class Muon(torch.optim.Muon):
                 buf.lerp_(grad, 1 - momentum)
                 update = grad.lerp(buf, momentum) if group["nesterov"] else buf
                 update = _orthogonalize(update, group)
-                if group.get("muon_plus_normalization") and group["adjust_lr_fn"] is None:
+                if group.get("muon_lr_scaling") == "paper":
                     # Unlike PyTorch's "original", the paper also scales down wide matrices.
                     adjusted_lr = lr * math.sqrt(param.size(0) / param.size(1))
                 else:
@@ -146,6 +149,12 @@ class MuonWithAuxAdamW(torch.optim.Optimizer):
                 f"Optimizer state has a different Muon/AdamW group layout "
                 f"(saved use_muon={saved_flags}, current use_muon={current_flags})"
             )
-        super().load_state_dict(state_dict)
+        # Restore buffers and the scheduled LR, but use the current Muon configuration.
+        # Replacing the whole group also removes Muon+ flags when switching back to Muon.
+        groups = [
+            dict(current, params=saved["params"], lr=saved["lr"]) if current["use_muon"] else saved
+            for current, saved in zip(self.param_groups, state_dict["param_groups"])
+        ]
+        super().load_state_dict(dict(state_dict, param_groups=groups))
         # Optimizer.load_state_dict creates new group dicts and a new state dict
         self._bind_children()
