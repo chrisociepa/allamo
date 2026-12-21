@@ -389,3 +389,23 @@ def test_muon_none_scaling_is_original_even_with_normalization():
         results.append(param.detach())
     torch.testing.assert_close(results[0], results[1], rtol=0, atol=0)
     torch.testing.assert_close(results[2], results[0] / 2, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kind", ["muon", "muon_plus"])
+def test_bf16_momentum_survives_orthogonalization_without_nesterov(kind):
+    from allamo.optimizer.muon import Muon
+
+    weight = torch.nn.Parameter(torch.zeros(2, 2, dtype=torch.bfloat16))
+    group = {"params": [weight]}
+    if kind == "muon_plus":
+        group["muon_plus_normalization"] = "row_col"
+    momentum = 0.5
+    optimizer = Muon([group], momentum=momentum, nesterov=False)
+    expected = torch.zeros_like(weight)
+    for i in range(2):
+        grad = torch.zeros_like(weight)
+        grad[i, i] = 1
+        weight.grad = grad
+        expected = momentum * expected + (1 - momentum) * grad
+        optimizer.step()
+        torch.testing.assert_close(optimizer.state[weight]["momentum_buffer"], expected, rtol=0, atol=0)

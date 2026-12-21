@@ -48,13 +48,14 @@ def _orthogonalize(update: torch.Tensor, group: dict) -> torch.Tensor:
 class Muon(torch.optim.Muon):
     """Extend torch.optim.Muon with DTensor support and optional Muon+ normalization."""
 
-    def _has_dtensor_params(self) -> bool:
-        return any(isinstance(p, DTensor) for group in self.param_groups for p in group["params"])
-
     @torch.no_grad()
     def step(self, closure=None):
-        if not self._has_dtensor_params() and not any(
+        # PyTorch's dense step also passes BF16 momentum directly to Newton-Schulz
+        # without Nesterov. Use our protected path for that case in plain Muon too.
+        if not any(
             g.get("muon_plus_normalization") or g.get("muon_lr_scaling") == "paper"
+            or any(isinstance(p, DTensor) or (not g["nesterov"] and p.dtype == torch.bfloat16)
+                   for p in g["params"])
             for g in self.param_groups
         ):
             return super().step(closure)
@@ -81,6 +82,9 @@ class Muon(torch.optim.Muon):
                 buf = state["momentum_buffer"]
                 buf.lerp_(grad, 1 - momentum)
                 update = grad.lerp(buf, momentum) if group["nesterov"] else buf
+                # Newton-Schulz normalizes in place after .bfloat16(), which can alias buf.
+                if update is buf and buf.dtype == torch.bfloat16:
+                    update = buf.clone()
                 update = _orthogonalize(update, group)
                 if group.get("muon_lr_scaling") == "paper":
                     # Unlike PyTorch's "original", the paper also scales down wide matrices.
