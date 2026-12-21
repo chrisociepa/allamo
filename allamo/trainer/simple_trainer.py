@@ -52,11 +52,8 @@ class SimpleTrainer(BaseTrainer):
 
         if self.config.compile:
             logger.info("Compiling model")
-            try:
-                model = torch.compile(model, mode=self.config.compile_mode)
-                logger.info("Model compiled and ready to use")
-            except Exception as err:
-                logger.warning(f"Unable to compile the model: {err}")
+            model = torch.compile(model, mode=self.config.compile_mode)
+            logger.info("Model compiled and ready to use")
 
         self.raw_model = model # neeeded in DDP training
         self.model = model
@@ -69,7 +66,7 @@ class SimpleTrainer(BaseTrainer):
         
         # optimizer
         self.optimizer = configure_optimizer(self.raw_model, self.config, self.device_type)
-        if self.checkpoint_manager.is_checkpoint_available():
+        if self.checkpoint_manager.should_load_optimizer_state():
             self.load_optimizer_checkpoint(self.optimizer)
 
     def load_optimizer_checkpoint(self, optimizer):
@@ -107,6 +104,7 @@ class SimpleTrainer(BaseTrainer):
         return super().model_forward_step(batch, last_gas_step)
 
     def close(self):
+        self.metrics_logger.close()
         if self.distributed():
             dist.barrier()
             dist.destroy_process_group()

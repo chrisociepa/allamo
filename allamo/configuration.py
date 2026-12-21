@@ -34,10 +34,18 @@ class AllamoConfiguration:
     gradient_accumulation_steps: int = 8
     num_train_epochs: int = None
     max_iters: int = 600000
+    optimizer: str = 'adamw'
     weight_decay: float = 1e-1
     beta1: float = 0.9
     beta2: float = 0.95
     grad_clip: float = 1.0
+    # Muon (optimizer='muon') updates hidden-layer matrices; the rest uses AdamW with the settings above
+    muon_learning_rate: float = None # None: same as learning_rate
+    muon_weight_decay: float = None # None: same as weight_decay
+    muon_momentum: float = 0.95
+    muon_nesterov: bool = True
+    muon_ns_steps: int = 5
+    muon_adjust_lr_fn: str = 'match_rms_adamw'
 
     adaptive_learning_rate: bool = False
     learning_rate: float = 6e-4
@@ -160,10 +168,17 @@ class AllamoConfiguration:
         parser.add_argument('--gradient_accumulation_steps', type=int, help='Help simulating larger batch sizes')
         parser.add_argument('--num_train_epochs', type=int, help='Total number of training epochs to perform')
         parser.add_argument('--max_iters', type=int, help='Total number of training iterations')
+        parser.add_argument('--optimizer', type=str, choices=['adamw', 'muon'], help='adamw, or muon for hidden-layer matrices with AdamW for embeddings, lm_head, norms and biases')
         parser.add_argument('--weight_decay', type=float, help='Max learning rate')
         parser.add_argument('--beta1', type=float, help='Adamw optimizer Beta1 param')
         parser.add_argument('--beta2', type=float, help='Adamw optimizer Beta2 param')
         parser.add_argument('--grad_clip', type=float, help='Clip gradients at this value. Disabled when 0.')
+        parser.add_argument('--muon_learning_rate', type=float, help='Peak Muon learning rate, scheduled like learning_rate. Defaults to learning_rate')
+        parser.add_argument('--muon_weight_decay', type=float, help='Muon weight decay. Defaults to weight_decay')
+        parser.add_argument('--muon_momentum', type=float, help='Muon momentum')
+        parser.add_argument('--muon_nesterov', action=argparse.BooleanOptionalAction, default=None, help='Use Nesterov momentum in Muon')
+        parser.add_argument('--muon_ns_steps', type=int, help='Number of Newton-Schulz iterations in Muon')
+        parser.add_argument('--muon_adjust_lr_fn', type=str, choices=['original', 'match_rms_adamw'], help='Muon learning rate adjustment per matrix shape. match_rms_adamw lets Muon reuse AdamW learning rate and weight decay')
 
         parser.add_argument('--adaptive_learning_rate', action='store_true', default=None, help='Whether to use adaptive learning rate')
         parser.add_argument('--learning_rate', type=float, help='Learning rate to start with')
@@ -225,7 +240,7 @@ class AllamoConfiguration:
         parser.add_argument('--gated_mlp', action='store_true', default=None, help='Enable gated MLP')
 
         parser.add_argument('--log_interval', type=int, help='Number of iterations when training loss is logged')
-        parser.add_argument('--log_metrics', action='store_true', default=None, help='Enable logging metrics')
+        parser.add_argument('--log_metrics', action=argparse.BooleanOptionalAction, default=None, help='Enable logging metrics')
         parser.add_argument('--metrics_logger', type=str, choices=['wandb', 'neptune'], help='Metrics logger type')
         parser.add_argument('--metrics_logger_project', type=str, help='Metrics logger project name')
         parser.add_argument('--metrics_logger_run_name', type=str, help='Metrics logger run name')
@@ -269,6 +284,13 @@ class AllamoConfiguration:
     def validate_configuration(self):
         if self.training_type is None:
             raise ValueError("Training type must be specified")
+        if self.optimizer not in ('adamw', 'muon'):
+            raise ValueError(f"Unsupported optimizer: {self.optimizer}")
+        if self.optimizer == 'muon':
+            if self.muon_adjust_lr_fn not in ('original', 'match_rms_adamw'):
+                raise ValueError(f"Unsupported muon_adjust_lr_fn: {self.muon_adjust_lr_fn}")
+            if self.muon_learning_rate is not None and self.learning_rate <= 0:
+                raise ValueError("muon_learning_rate requires a positive learning_rate, which sets the schedule scale")
     
     def should_override_config(self, iter_num):
         return self.config_override_check_interval is not None and \

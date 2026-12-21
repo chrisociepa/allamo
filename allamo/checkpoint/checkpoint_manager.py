@@ -61,6 +61,7 @@ class CheckpointManager:
         self.model_spec = model_spec
         self.checkpoint_dir = self.config.checkpoint_path if self.config.checkpoint_path else self.config.out_dir
         self.checkpoint_name = None
+        self.checkpoint_optimizer = None
         
     def init_checkpoint(self):
         if self.config.init_from == 'resume':
@@ -94,6 +95,9 @@ class CheckpointManager:
             if hasattr(self.config, k) and k in config_checkpoint['model_args']:
                 setattr(self.config, k, config_checkpoint['model_args'][k])
         
+        # checkpoints created before the optimizer setting was introduced always used AdamW
+        self.checkpoint_optimizer = config_checkpoint.get('config', {}).get('optimizer', 'adamw')
+
         if 'training_uuid' in config_checkpoint:
             self.train_ctx.training_uuid = config_checkpoint['training_uuid']
         if 'iter_num' in config_checkpoint:
@@ -119,6 +123,23 @@ class CheckpointManager:
     
     def is_checkpoint_available(self):
         return self.checkpoint_name is not None
+
+    def should_load_optimizer_state(self):
+        """
+        Optimizer state can be restored only for the same optimizer type.
+        When it changes (e.g. continuing an AdamW run with Muon), the model weights are loaded
+        and the optimizer starts from scratch.
+        """
+        if not self.is_checkpoint_available():
+            return False
+        if self.checkpoint_optimizer is None or self.checkpoint_optimizer == self.config.optimizer:
+            return True
+        if self.train_ctx.master_process:
+            logger.warning(
+                f"Checkpoint '{self.checkpoint_name}' was trained with optimizer '{self.checkpoint_optimizer}', "
+                f"but '{self.config.optimizer}' is configured. Optimizer state will not be loaded and starts from scratch"
+            )
+        return False
 
     def load_regular_model_checkpoint(self, model):
         model_ckpt_file_path = get_model_checkpoint_path(self.checkpoint_name, self.checkpoint_dir)

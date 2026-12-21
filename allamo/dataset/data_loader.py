@@ -145,6 +145,23 @@ class AllamoDataLoader:
         self.reload_buffer(dataset)
         return batch
         
+    def get_train_batch(self):
+        """
+        Same as get_batch, but when num_train_epochs is set, the last epoch ends with
+        a smaller batch instead of filling it with samples from the next epoch,
+        and None is returned once all samples of the last epoch have been used.
+        """
+        limit = self.config.num_train_epochs
+        if limit is not None and self.epoch + 1 == limit and self.get_num_loaded_files() == len(self.dataset.dataset_files):
+            remaining = len(self.dataset) - self.dataset_offset
+            if remaining == 0:
+                return None
+            if remaining < self.batch_size:
+                samples = self.dataset[self.dataset_offset:len(self.dataset)]
+                self.dataset_offset += remaining
+                return self.prepare_samples(samples)
+        return self.get_batch()
+
     def get_batch(self):
         if self.config.dataset_buffer and self.buffer_thread is not None:
             # get_batch may be called several times in a row (e.g. to collect all

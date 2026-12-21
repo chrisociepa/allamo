@@ -110,10 +110,7 @@ def parallelize_model_with_fsdp1(model, config: AllamoConfiguration, with_activa
     
     if config.compile:
         logger.info("Compiling model")
-        try:
-            model = torch.compile(model, mode=config.compile_mode)
-            logger.info("Model compiled and ready to use")
-        except Exception as err:
-            logger.warning(f"Unable to compile the model: {err}")
+        model = torch.compile(model, mode=config.compile_mode)
+        logger.info("Model compiled and ready to use")
     
     return model
